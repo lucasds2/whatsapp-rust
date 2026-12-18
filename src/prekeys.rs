@@ -318,6 +318,12 @@ fn authenticate_cold_primary_bundles(
     Ok(())
 }
 
+/// The server refused to hand out this contact's identity. Group refresh
+/// leaves that member out of the fanout; any other send fails.
+#[derive(Debug, thiserror::Error)]
+#[error("primary identity unavailable for ADV verification")]
+pub(crate) struct AdvPrimaryUnavailable;
+
 impl Client {
     /// Allocate flight coordination only when an account needs cold ADV discovery.
     fn adv_bootstrap(&self) -> &Arc<AdvBootstrapRegistry> {
@@ -340,10 +346,13 @@ impl Client {
         reason: Option<PreKeyFetchReason>,
     ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<[u8; 32]>> {
         Box::pin(async move {
-            let spec = match reason {
-                Some(reason) => PreKeyFetchSpec::with_reason(vec![primary.clone()], reason),
-                None => PreKeyFetchSpec::new(vec![primary.clone()]),
+            // A cold bootstrap asks the way WhatsApp Web does, with the identity
+            // IQ. The reason-less pre-key fetch it used before is refused by the
+            // server since 2026-12-07 and consumed a one-time pre-key per contact.
+            let Some(reason) = reason else {
+                return self.query_adv_identity_keys(primary).await;
             };
+            let spec = PreKeyFetchSpec::with_reason(vec![primary.clone()], reason);
             let response = self.execute(spec).await?;
             let bundle = response.bundles.get(primary).ok_or_else(|| {
                 anyhow::anyhow!("primary identity unavailable for ADV verification")
@@ -352,6 +361,37 @@ impl Client {
                 .public_key()
                 .public_key_bytes())
         })
+    }
+
+    /// Read one primary's identity key with the identity IQ. A refusal that
+    /// names this contact alone is [`AdvPrimaryUnavailable`]; throttling and
+    /// faults stay ordinary errors so they fail the send instead of silently
+    /// leaving the member out.
+    async fn query_adv_identity_keys(&self, primary: &Jid) -> anyhow::Result<[u8; 32]> {
+        use wacore::iq::prekeys::IdentityKeysSpec;
+        // The IQ names exactly one contact, so a whole-IQ refusal without a
+        // server-directed backoff is that contact's refusal.
+        let entries = match self
+            .execute(IdentityKeysSpec::new(vec![primary.clone()]))
+            .await
+        {
+            Ok(entries) => entries,
+            Err(crate::request::IqError::ServerError {
+                code: 400 | 403 | 404 | 406,
+                backoff: None,
+                ..
+            }) => return Err(AdvPrimaryUnavailable.into()),
+            Err(error) => return Err(error.into()),
+        };
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+            .ok_or(AdvPrimaryUnavailable)?;
+        match entry.identity {
+            Ok(identity) => Ok(identity),
+            Err(error) if error.is_refusal() => Err(AdvPrimaryUnavailable.into()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.fetch_pre_keys", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
@@ -1424,7 +1464,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
+    async fn adv_bootstrap_fetches_primary_identity_before_persisting_trust() {
         use wacore::iq::prekeys::PreKeyBundleUserNode;
         use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
         use wacore::protocol::ProtocolNode;
@@ -1490,7 +1530,7 @@ mod tests {
             assert_eq!(
                 request
                     .get()
-                    .get_optional_child("key")
+                    .get_optional_child("identity")
                     .unwrap()
                     .get_optional_child("user")
                     .unwrap()
@@ -1519,9 +1559,20 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                .unwrap()
-                .into_node();
+            // The identity query carries no signature; a refused user is the failure.
+            let user = if valid {
+                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                    .unwrap()
+                    .into_node()
+            } else {
+                NodeBuilder::new("user")
+                    .attr("jid", &primary)
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "404")
+                        .attr("text", "item-not-found")
+                        .build()])
+                    .build()
+            };
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")
