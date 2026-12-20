@@ -2457,7 +2457,9 @@ impl Client {
                     Err(error)
                         if mode == DeviceListApplyMode::GroupRefresh
                             && (error.is::<DeviceListIdentityConflict>()
-                                || error.is::<crate::prekeys::AdvPrimaryUnavailable>()) =>
+                                || error.chain().any(|cause| {
+                                    cause.is::<crate::prekeys::AdvPrimaryUnavailable>()
+                                })) =>
                     {
                         PreparedAccountIdentity::Rejected
                     }

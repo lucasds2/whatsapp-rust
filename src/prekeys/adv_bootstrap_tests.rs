@@ -69,7 +69,7 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let iq = decode_sent_iq(&transport, 0).await;
         let node = iq.get();
         let requested = node
-            .get_optional_child("identity")
+            .get_optional_child("key")
             .unwrap()
             .get_optional_child("user")
             .unwrap()
@@ -333,20 +333,9 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         IdentityKey::new(account.public_key),
     )
     .unwrap();
-    // The identity query carries no signature; a refused user is the failure.
-    let user = if valid {
-        PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-            .unwrap()
-            .into_node()
-    } else {
-        NodeBuilder::new("user")
-            .attr("jid", primary)
-            .children([NodeBuilder::new("error")
-                .attr("code", "404")
-                .attr("text", "item-not-found")
-                .build()])
-            .build()
-    };
+    let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+        .unwrap()
+        .into_node();
     // Exercise the actual IQ correlator, not direct waiter completion.
     client
         .process_node(node_to_owned_ref(
@@ -359,9 +348,9 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Concurrent callers share both success and a per-user refusal without a second IQ.
+/// Concurrent callers share both authenticated success and signature failure without a second IQ.
 #[tokio::test]
-async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
+async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching() {
     for valid in [true, false] {
         let (client, transport) = create_iq_test_client().await;
         let primary = Jid::pn("12025550170");
@@ -620,92 +609,134 @@ async fn adv_bootstrap_writer_delays_store_release_after_client_drop() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
-/// A refused contact is a missing primary; throttling or a server fault stays a lookup failure.
-#[tokio::test]
-async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
-    use crate::error::ErrorChainExt;
-    for (code, refusal) in [("404", true), ("429", false), ("500", false)] {
-        let (client, transport) = create_iq_test_client().await;
-        let primary = Jid::lid("100000000000190");
-        let leader = request(&client, primary.with_device(7));
-        let iq = decode_sent_iq(&transport, 0).await;
-        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
-        client
-            .process_node(node_to_owned_ref(
-                &NodeBuilder::new("iq")
-                    .attr("id", id.as_str())
-                    .attr("type", "result")
-                    .children([NodeBuilder::new("list")
-                        .children([NodeBuilder::new("user")
-                            .attr("jid", &primary)
-                            .children([NodeBuilder::new("error")
-                                .attr("code", code)
-                                .attr("text", "test")
-                                .build()])
-                            .build()])
-                        .build()])
-                    .build(),
-            ))
-            .await;
-        let error = leader.await.unwrap().unwrap_err();
-        assert_eq!(
-            error
-                .sources()
-                .any(|cause| cause.is::<crate::prekeys::AdvPrimaryUnavailable>()),
-            refusal,
-            "code {code}: {error}"
-        );
-        assert_eq!(
-            error
-                .sources()
-                .any(|cause| cause.is::<wacore::iq::prekeys::IdentityKeyUserError>()),
-            !refusal,
-            "code {code}: {error}"
-        );
-        client.signal_shutdown_sync();
-    }
+/// Deliver a whole-IQ server error through the IQ correlator.
+async fn answer_error(client: &Arc<Client>, id: &str, code: &str) {
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id)
+                .attr("type", "error")
+                .children([NodeBuilder::new("error")
+                    .attr("code", code)
+                    .attr("text", "refused")
+                    .build()])
+                .build(),
+        ))
+        .await;
 }
 
-/// The bootstrap IQ names one contact: a whole-IQ refusal leaves only it out, throttling does not.
+/// Deliver an identity-query answer for one user: a key, or that user's refusal.
+async fn answer_identity(client: &Arc<Client>, id: &str, primary: &Jid, key: Option<[u8; 32]>) {
+    let user = match key {
+        Some(key) => NodeBuilder::new("user")
+            .attr("jid", primary)
+            .children([
+                NodeBuilder::new("type").bytes(vec![5]).build(),
+                NodeBuilder::new("identity").bytes(key.to_vec()).build(),
+            ])
+            .build(),
+        None => NodeBuilder::new("user")
+            .attr("jid", primary)
+            .children([NodeBuilder::new("error")
+                .attr("code", "404")
+                .attr("text", "item-not-found")
+                .build()])
+            .build(),
+    };
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id)
+                .attr("type", "result")
+                .children([NodeBuilder::new("list").children([user]).build()])
+                .build(),
+        ))
+        .await;
+}
+
+fn sent_id(iq: &Arc<wacore_binary::OwnedNodeRef>) -> String {
+    iq.get().attrs().optional_string("id").unwrap().into_owned()
+}
+
+/// Since 2026-12-07 the bundle fetch is refused: the identity query takes over.
 #[tokio::test]
-async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
-    use crate::error::ErrorChainExt;
-    for (code, backoff, refusal) in [
-        ("400", None, true),
-        ("404", None, true),
-        ("400", Some("30"), false),
-        ("429", None, false),
-        ("503", None, false),
-    ] {
-        let (client, transport) = create_iq_test_client().await;
-        let primary = Jid::lid("100000000000191");
-        let leader = request(&client, primary.with_device(7));
-        let iq = decode_sent_iq(&transport, 0).await;
-        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
-        let mut error = NodeBuilder::new("error")
-            .attr("code", code)
-            .attr("text", "bad-request");
-        if let Some(backoff) = backoff {
-            error = error.attr("backoff", backoff);
-        }
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_the_bundle_is_refused() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000201");
+    let caller = request(&client, primary.with_device(7));
+    let first = decode_sent_iq(&transport, 0).await;
+    assert!(first.get().get_optional_child("key").is_some());
+    answer_error(&client, &sent_id(&first), "400").await;
+    let second = decode_sent_iq(&transport, 1).await;
+    assert!(second.get().get_optional_child("identity").is_some());
+    let key = *KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>())
+        .public_key
+        .public_key_bytes();
+    answer_identity(&client, &sent_id(&second), &primary, Some(key)).await;
+    assert_eq!(caller.await.unwrap().unwrap(), key);
+    assert_eq!(transport.sent_count(), 2);
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A contact refused by both queries is that contact's rejection, directly downcastable
+/// for the leader and for a caller that joined the shared flight.
+#[tokio::test]
+async fn cold_bootstrap_refused_twice_stays_directly_downcastable_for_leader_and_joiner() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000202");
+    let leader = request(&client, primary.with_device(7));
+    let first = decode_sent_iq(&transport, 0).await;
+    let joiner = request(&client, primary.with_device(9));
+    wait_for_joiner(&client).await;
+    answer_error(&client, &sent_id(&first), "400").await;
+    let second = decode_sent_iq(&transport, 1).await;
+    answer_identity(&client, &sent_id(&second), &primary, None).await;
+    for caller in [leader, joiner] {
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(error.is::<AdvPrimaryUnavailable>(), "{error:?}");
+    }
+    assert_eq!(transport.sent_count(), 2);
+    assert!(
         client
-            .process_node(node_to_owned_ref(
-                &NodeBuilder::new("iq")
-                    .attr("id", id.as_str())
-                    .attr("type", "error")
-                    .attr("from", "s.whatsapp.net")
-                    .children([error.build()])
-                    .build(),
-            ))
-            .await;
-        let error = leader.await.unwrap().unwrap_err();
-        assert_eq!(
-            error
-                .sources()
-                .any(|cause| cause.is::<crate::prekeys::AdvPrimaryUnavailable>()),
-            refusal,
-            "code {code} backoff {backoff:?}: {error}"
-        );
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A bundle that fails authentication keeps its verdict: no identity query may overrule it.
+#[tokio::test]
+async fn cold_bootstrap_does_not_fall_back_over_an_invalid_bundle_signature() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000203");
+    let caller = request(&client, primary.with_device(7));
+    let first = decode_sent_iq(&transport, 0).await;
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &sent_id(&first), &primary, &account, false).await;
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(!error.is::<AdvPrimaryUnavailable>(), "{error:?}");
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
+}
+
+/// Throttling and faults of the bundle fetch fail the send instead of spending the fallback.
+#[tokio::test]
+async fn cold_bootstrap_does_not_fall_back_on_throttling_or_server_faults() {
+    for code in ["429", "500"] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000204");
+        let caller = request(&client, primary.with_device(7));
+        let first = decode_sent_iq(&transport, 0).await;
+        answer_error(&client, &sent_id(&first), code).await;
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(!error.is::<AdvPrimaryUnavailable>(), "{code}: {error:?}");
+        assert_eq!(transport.sent_count(), 1, "{code}");
         client.signal_shutdown_sync();
     }
 }

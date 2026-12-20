@@ -212,8 +212,13 @@ pub struct IdentityKeyEntry {
 #[non_exhaustive]
 pub enum IdentityKeyUserError {
     /// The server's per-user `<error>`.
-    #[error("identity key refused for user: code={code}, text={}", wacore_binary::diagnostics::ProtocolText::new(.text))]
-    Server { code: u16, text: String },
+    #[error("identity key refused for user: code={code}, text={}, backoff={backoff:?}", wacore_binary::diagnostics::ProtocolText::new(.text))]
+    Server {
+        code: u16,
+        text: String,
+        /// Server-directed retry delay in seconds: the answer is throttling, not a verdict.
+        backoff: Option<u32>,
+    },
     /// No 32-byte `<identity>` to read; only this user's entry is unusable.
     #[error("malformed identity for user")]
     Malformed,
@@ -223,10 +228,15 @@ pub enum IdentityKeyUserError {
 impl std::fmt::Debug for IdentityKeyUserError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Server { code, text } => f
+            Self::Server {
+                code,
+                text,
+                backoff,
+            } => f
                 .debug_struct("Server")
                 .field("code", code)
                 .field("text", &wacore_binary::diagnostics::ProtocolText::new(text))
+                .field("backoff", backoff)
                 .finish(),
             Self::Malformed => f.write_str("Malformed"),
         }
@@ -241,6 +251,7 @@ impl IdentityKeyUserError {
             Self::Malformed
                 | Self::Server {
                     code: 400 | 403 | 404 | 406,
+                    backoff: None,
                     ..
                 }
         )
@@ -283,15 +294,30 @@ impl IqSpec for IdentityKeysSpec {
                         .optional_string("text")
                         .map(|text| text.into_owned())
                         .unwrap_or_default(),
+                    // A present but unreadable backoff still means "not a verdict".
+                    backoff: attrs
+                        .optional_string("backoff")
+                        .map(|backoff| backoff.parse().unwrap_or(0)),
                 })
             } else {
                 match user
                     .get_optional_child("identity")
                     .map(|node| node.content.as_ref())
                 {
-                    Some(Some(NodeContentRef::Bytes(bytes))) => {
+                    Some(Some(NodeContentRef::Bytes(bytes)))
+                        if user.get_optional_child("type").is_none_or(|node| {
+                            // Curve25519 (5); any other key type is not an account anchor.
+                            matches!(
+                                node.content.as_ref(),
+                                Some(NodeContentRef::Bytes(kind)) if kind.as_ref() == [5]
+                            )
+                        }) =>
+                    {
                         <[u8; 32]>::try_from(bytes.as_ref())
-                            .map_err(|_| IdentityKeyUserError::Malformed)
+                            .ok()
+                            // An all-zero key is no identity, only a degenerate answer.
+                            .filter(|key| key.iter().any(|byte| *byte != 0))
+                            .ok_or(IdentityKeyUserError::Malformed)
                     }
                     _ => Err(IdentityKeyUserError::Malformed),
                 }
@@ -1095,6 +1121,7 @@ mod tests {
                     identity: Err(IdentityKeyUserError::Server {
                         code: 404,
                         text: "item-not-found".into(),
+                        backoff: None,
                     }),
                 },
             ]
@@ -1139,6 +1166,7 @@ mod tests {
         let error = IdentityKeyUserError::Server {
             code: 500,
             text: "secret detail from the server".into(),
+            backoff: None,
         };
         for shown in [error.to_string(), format!("{error:?}")] {
             assert!(shown.contains("500"), "{shown}");
@@ -1154,6 +1182,7 @@ mod tests {
         let server = |code| IdentityKeyUserError::Server {
             code,
             text: String::new(),
+            backoff: None,
         };
         assert!(IdentityKeyUserError::Malformed.is_refusal());
         for code in [400, 403, 404, 406] {
@@ -1162,6 +1191,82 @@ mod tests {
         for code in [0, 429, 500, 503] {
             assert!(!server(code).is_refusal(), "{code}");
         }
+        // A server-directed backoff turns even a refusal code into throttling.
+        let backed_off = IdentityKeyUserError::Server {
+            code: 400,
+            text: String::new(),
+            backoff: Some(30),
+        };
+        assert!(!backed_off.is_refusal());
+    }
+
+    #[test]
+    fn identity_keys_spec_reads_a_per_user_backoff() {
+        let jid: Jid = "100000000000001@lid".parse().unwrap();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", &jid)
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "400")
+                        .attr("backoff", "30")
+                        .build()])
+                    .build()])
+                .build()])
+            .build();
+        let entries = IdentityKeysSpec::new(vec![jid])
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert!(matches!(
+            &entries[0].identity,
+            Err(IdentityKeyUserError::Server {
+                code: 400,
+                backoff: Some(30),
+                ..
+            })
+        ));
+        assert!(!entries[0].identity.clone().unwrap_err().is_refusal());
+    }
+
+    #[test]
+    fn identity_keys_spec_rejects_a_zero_key_and_a_foreign_key_type() {
+        let zero: Jid = "100000000000001@lid".parse().unwrap();
+        let foreign: Jid = "100000000000002@lid".parse().unwrap();
+        let typed: Jid = "100000000000003@lid".parse().unwrap();
+        let user = |jid: &Jid, kind: u8, key: Vec<u8>| {
+            NodeBuilder::new("user")
+                .attr("jid", jid)
+                .children([
+                    NodeBuilder::new("type").bytes(vec![kind]).build(),
+                    NodeBuilder::new("identity").bytes(key).build(),
+                ])
+                .build()
+        };
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([
+                    user(&zero, 5, vec![0; 32]),
+                    user(&foreign, 7, vec![9; 32]),
+                    user(&typed, 5, vec![9; 32]),
+                ])
+                .build()])
+            .build();
+        let entries = IdentityKeysSpec::new(vec![zero.clone(), foreign.clone(), typed.clone()])
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let identity = |jid: &Jid| {
+            entries
+                .iter()
+                .find(|entry| entry.jid == *jid)
+                .unwrap()
+                .identity
+                .clone()
+        };
+        assert_eq!(identity(&zero), Err(IdentityKeyUserError::Malformed));
+        assert_eq!(identity(&foreign), Err(IdentityKeyUserError::Malformed));
+        assert_eq!(identity(&typed), Ok([9; 32]));
     }
 
     #[test]

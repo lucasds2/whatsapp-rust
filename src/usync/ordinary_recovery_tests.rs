@@ -7881,3 +7881,64 @@ async fn adv_review_equal_timestamp_history_preserves_authenticated_rotation() {
         }
     }
 }
+
+/// Answer the cold bootstrap of one primary the way the server has since 2026-12-07:
+/// the bundle fetch and the identity query are both refused.
+async fn refuse_cold_bootstrap(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    for index in 0..2 {
+        let iq = decode_sent_iq(transport, index).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .children([NodeBuilder::new("error")
+                .attr("code", "400")
+                .attr("text", "bad-request")
+                .build()])
+            .build();
+        answer_iq(client, &id, &response).await;
+    }
+}
+
+/// One contact the server refuses leaves only that contact out of a group refresh.
+#[tokio::test]
+async fn group_refresh_leaves_out_a_member_whose_identity_the_server_refuses() {
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::lid("100000000000301");
+    let response = migration_response(&user);
+    let prepare = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .prepare_device_list_identities(&response, DeviceListApplyMode::GroupRefresh)
+                .await
+        })
+    };
+    refuse_cold_bootstrap(&client, &transport).await;
+    let prepared = prepare.await.unwrap().unwrap();
+    assert_eq!(prepared.len(), 1);
+    assert!(matches!(prepared[0].1, PreparedAccountIdentity::Rejected));
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// Outside a group refresh the same refusal still fails: only a group may skip a member.
+#[tokio::test]
+async fn an_ordinary_refresh_still_fails_when_the_server_refuses_the_identity() {
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::lid("100000000000302");
+    let response = migration_response(&user);
+    let prepare = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh)
+                .await
+        })
+    };
+    refuse_cold_bootstrap(&client, &transport).await;
+    assert!(prepare.await.unwrap().is_err());
+    client.signal_shutdown_sync();
+}

@@ -129,9 +129,14 @@ impl AdvBootstrapRegistry {
 #[derive(Debug)]
 struct SharedAdvBootstrapError(Arc<anyhow::Error>);
 
-/// Keep trust conflicts downcastable for per-contact group rejection; share other error sources.
+/// Keep per-contact verdicts downcastable for group rejection; share other error sources.
 fn shared_adv_bootstrap_error(error: Arc<anyhow::Error>) -> anyhow::Error {
     use crate::usync::DeviceListIdentityConflict;
+    // The refusal verdict of one contact must stay directly downcastable too:
+    // group refresh matches it with `Error::is`, which does not walk `source()`.
+    if error.is::<AdvPrimaryUnavailable>() {
+        return AdvPrimaryUnavailable.into();
+    }
     match error.downcast_ref::<DeviceListIdentityConflict>() {
         Some(DeviceListIdentityConflict::Alias) => DeviceListIdentityConflict::Alias.into(),
         Some(DeviceListIdentityConflict::Primary) => DeviceListIdentityConflict::Primary.into(),
@@ -346,21 +351,84 @@ impl Client {
         reason: Option<PreKeyFetchReason>,
     ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<[u8; 32]>> {
         Box::pin(async move {
-            // A cold bootstrap asks the way WhatsApp Web does, with the identity
-            // IQ. The reason-less pre-key fetch it used before is refused by the
-            // server since 2026-12-07 and consumed a one-time pre-key per contact.
-            let Some(reason) = reason else {
-                return self.query_adv_identity_keys(primary).await;
+            let cold = reason.is_none();
+            let spec = match reason {
+                Some(reason) => PreKeyFetchSpec::with_reason(vec![primary.clone()], reason),
+                None => PreKeyFetchSpec::new(vec![primary.clone()]),
             };
-            let spec = PreKeyFetchSpec::with_reason(vec![primary.clone()], reason);
             let response = self.execute(spec).await?;
-            let bundle = response.bundles.get(primary).ok_or_else(|| {
-                anyhow::anyhow!("primary identity unavailable for ADV verification")
-            })?;
+            let Some(bundle) = response.bundles.get(primary) else {
+                // A per-user rejection carries its code: a refusal is a verdict on
+                // this contact, throttling or a fault is not. Losing the code here
+                // would let a 429 masquerade as a missing primary and spend the
+                // identity-query fallback.
+                if let Some(rejected) = response
+                    .rejected
+                    .iter()
+                    .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+                    && !matches!(rejected.code, 400 | 403 | 404 | 406)
+                {
+                    anyhow::bail!(
+                        "primary identity lookup rejected with code {} during ADV verification",
+                        rejected.code
+                    );
+                }
+                return Err(if cold {
+                    AdvPrimaryUnavailable.into()
+                } else {
+                    anyhow::anyhow!("primary identity unavailable for ADV verification")
+                });
+            };
             Ok(*authenticated_primary_identity(bundle)?
                 .public_key()
                 .public_key_bytes())
         })
+    }
+
+    /// Cold bootstrap prefers the signed primary bundle: its identity is
+    /// authenticated by the signed pre-key, so it is the anchor a companion
+    /// certificate and a signed device list actually verify against. The
+    /// identity-only query WhatsApp Web uses is unauthenticated, and a server
+    /// can answer it successfully with a key that anchors neither, which would
+    /// poison the persisted anchor. Since 2026-12-07 the real server answers
+    /// the single-primary bundle fetch with 400, so a refusal, a missing or a
+    /// malformed answer falls back to the identity query. A bundle that fails
+    /// authentication does not: its signature verdict stands. Throttling and
+    /// faults do not fall back either, and when the identity query also fails
+    /// its verdict stands, so a refused contact stays unavailable.
+    async fn query_account_identity_key(&self, primary: &Jid) -> anyhow::Result<[u8; 32]> {
+        use crate::request::IqError;
+        let error = match self.query_adv_account_identity(primary, None).await {
+            Ok(key) => return Ok(key),
+            Err(error) => error,
+        };
+        let falls_back = error.is::<AdvPrimaryUnavailable>()
+            || matches!(
+                error.downcast_ref::<IqError>(),
+                Some(
+                    IqError::ParseError(_)
+                        | IqError::UnexpectedResponseType { .. }
+                        | IqError::ServerError {
+                            code: 400 | 403 | 404 | 406,
+                            backoff: None,
+                            ..
+                        }
+                )
+            );
+        if !falls_back {
+            return Err(error);
+        }
+        match self.query_adv_identity_keys(primary).await {
+            Ok(key) => Ok(key),
+            Err(fallback) => {
+                log::debug!(
+                    "identity-query fallback for {} also failed: {fallback:?}; \
+                     returning its verdict over the bundle error {error:?}",
+                    primary.observe()
+                );
+                Err(fallback)
+            }
+        }
     }
 
     /// Read one primary's identity key with the identity IQ. A refusal that
@@ -603,7 +671,7 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_adv_account_identity(primary, None).await?;
+        let key = self.query_account_identity_key(primary).await?;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -1464,7 +1532,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn adv_bootstrap_fetches_primary_identity_before_persisting_trust() {
+    async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
         use wacore::iq::prekeys::PreKeyBundleUserNode;
         use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
         use wacore::protocol::ProtocolNode;
@@ -1530,7 +1598,7 @@ mod tests {
             assert_eq!(
                 request
                     .get()
-                    .get_optional_child("identity")
+                    .get_optional_child("key")
                     .unwrap()
                     .get_optional_child("user")
                     .unwrap()
@@ -1559,20 +1627,9 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            // The identity query carries no signature; a refused user is the failure.
-            let user = if valid {
-                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                    .unwrap()
-                    .into_node()
-            } else {
-                NodeBuilder::new("user")
-                    .attr("jid", &primary)
-                    .children([NodeBuilder::new("error")
-                        .attr("code", "404")
-                        .attr("text", "item-not-found")
-                        .build()])
-                    .build()
-            };
+            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                .unwrap()
+                .into_node();
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")
